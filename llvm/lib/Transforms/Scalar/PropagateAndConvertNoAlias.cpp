@@ -971,24 +971,6 @@ bool PropagateAndConvertNoAliasPass::doit(Function &F, DominatorTree &DT) {
     I->setOperand(Index, ArgGuard);
   };
 
-  // Map known provenance.noalias that are not handled to themselves; also map
-  // their direct users
-  for (auto SNI : CollapseableProvenanceNoAliasIntrinsics)
-    if (Handled.find(SNI) == Handled.end()) {
-      // note: this shadows the traversal from deduceProvenancePHIs
-      ProvenanceWorklist worklist = {SNI};
-      while (!worklist.empty()) {
-        Instruction *worker = worklist.pop_back_val();
-        I2NewV[worker] = worker;
-        for (auto *SNIUser : worker->users()) {
-          if (isa<SelectInst>(SNIUser) || isa<BitCastInst>(SNIUser) ||
-              isa<AddrSpaceCastInst>(SNIUser) ||
-              isa<GetElementPtrInst>(SNIUser))
-            worklist.push_back(cast<Instruction>(SNIUser));
-        }
-      }
-    }
-
   // Besides instructions in CreationList, a dependency can only be the
   // provenance of a guard, which needs no rebuilding. Map it to itself up
   // front, as Phase 3 does not visit the dependencies of a PHI.
