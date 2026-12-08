@@ -989,6 +989,14 @@ bool PropagateAndConvertNoAliasPass::doit(Function &F, DominatorTree &DT) {
       }
     }
 
+  // Besides instructions in CreationList, a dependency can only be the
+  // provenance of a guard, which needs no rebuilding. Map it to itself up
+  // front, as Phase 3 does not visit the dependencies of a PHI.
+  for (Instruction *Guard : DecentNoAliasArgGuards)
+    if (auto *Prov = dyn_cast<Instruction>(Guard->getOperand(1)))
+      if (!Handled.count(Prov))
+        I2NewV[Prov] = Prov;
+
   // We are doing a number of sweeps. This should always end. Normally the
   // amount of sweeps is low. During initial development, a number of bugs where
   // found by putting a hard limit on the the amount.
@@ -1236,7 +1244,7 @@ bool PropagateAndConvertNoAliasPass::doit(Function &F, DominatorTree &DT) {
       for (unsigned i = 0, ci = Deps.size(); i < ci; ++i) {
         LLVM_DEBUG(if (Deps[i]) llvm::dbgs()
                    << "--- UPDATING:Deps:" << *Deps[i] << "\n");
-        Value *IncomingValue = Deps[i] ? I2NewV[Deps[i]] : nullptr;
+        Value *IncomingValue = getNewIOrOperand(Deps[i], nullptr);
         if (IncomingValue) {
           if (IncomingValue->getType() != PHI->getType()) {
             IncomingValue = createBitOrPointerOrAddrSpaceCast(
@@ -1262,12 +1270,7 @@ bool PropagateAndConvertNoAliasPass::doit(Function &F, DominatorTree &DT) {
     for (unsigned i = 0, ci = BasePHI->getNumOperands(); i < ci; ++i) {
       auto *BB = BasePHI->getIncomingBlock(i);
       Value *IncomingValue =
-          Deps[i] ? I2NewV[Deps[i]] : BasePHI->getIncomingValue(i);
-      if (IncomingValue == nullptr) {
-        LLVM_DEBUG(llvm::dbgs()
-                   << "--- hmm.. operand " << i << " became undef\n");
-        IncomingValue = UndefValue::get(NewPHI->getType());
-      }
+          getNewIOrOperand(Deps[i], BasePHI->getIncomingValue(i));
       if (IncomingValue->getType() != NewPHI->getType()) {
         IncomingValue = createBitOrPointerOrAddrSpaceCast(
             IncomingValue, NewPHI->getType(), VT2C);
