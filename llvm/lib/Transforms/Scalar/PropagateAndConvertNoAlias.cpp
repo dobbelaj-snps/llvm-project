@@ -166,7 +166,7 @@ typedef SmallPtrSet<BasicBlock *, 4> BasicBlockSet;
 static void propagateInstructionsForProvenance(
     ProvenanceWorklist &InstructionsForProvenance, I2Deps &Handled,
     ProvenanceWorklist &out_CreationList, InstructionSet &ProvenancePHIs,
-    BasicBlockSet &DeadBasicBlocks) {
+    InstructionSet &ProvenanceSelects, BasicBlockSet &DeadBasicBlocks) {
   auto updateMatchingOperands = [](Instruction *U, Instruction *I,
                                    DepsVector &Deps, Instruction *I4SC) {
     assert(U->getNumOperands() == Deps.size());
@@ -245,7 +245,8 @@ static void propagateInstructionsForProvenance(
             if (MatchesOp2) {
               HI.first->second[1] = I4SC;
             }
-            if (HI.second) {
+            if (HI.second && !ProvenanceSelects.contains(U)) {
+              // This is a normal select, consider it for propagation
               InstructionsForProvenance.push_back(U);
             }
           }
@@ -655,13 +656,12 @@ void collapseProvenanceNoAlias(
   }
 }
 
-// Look at users of llvm.provenance.noalias to find PHI nodes that are used for
-// pointer provenance
-static void
-deduceProvenancePHIs(ProvenanceWorklist &ProvenanceNoAliasIntrinsics,
-                     InstructionSet &out_ProvenancePHIs,
-                     InstructionSet &out_NoAliasArgGuard,
-                     BasicBlockSet &DeadBasicBlocks) {
+// Look at users of llvm.provenance.noalias to find PHI nodes and selects that
+// are used for pointer provenance
+static void deduceProvenancePHIs(
+    ProvenanceWorklist &ProvenanceNoAliasIntrinsics,
+    InstructionSet &out_ProvenancePHIs, InstructionSet &out_ProvenanceSelects,
+    InstructionSet &out_NoAliasArgGuard, BasicBlockSet &DeadBasicBlocks) {
   LLVM_DEBUG(llvm::dbgs() << "-- Looking up ptr_provenance PHI nodes\n");
   for (Instruction *SNI : ProvenanceNoAliasIntrinsics) {
     ProvenanceWorklist worklist = {SNI};
@@ -686,6 +686,9 @@ deduceProvenancePHIs(ProvenanceWorklist &ProvenanceNoAliasIntrinsics,
                    isa<AddrSpaceCastInst>(SNIUser) ||
                    isa<GetElementPtrInst>(SNIUser)) {
           assert(SNIUser != worker && "not in ssa form ?");
+          // Identify as a ptr_provenance select
+          if (isa<SelectInst>(SNIUser))
+            out_ProvenanceSelects.insert(SNIUser);
           // look through select/bitcast/addressspacecast
           worklist.push_back(SNIUser);
         } else {
@@ -791,6 +794,7 @@ bool PropagateAndConvertNoAliasPass::doit(Function &F, DominatorTree &DT) {
   ProvenanceWorklist CollapseableProvenanceNoAliasIntrinsics;
   ValueType2CastMap VT2C;
   InstructionSet ProvenancePHIs;
+  InstructionSet ProvenanceSelects;
   ProvenanceWorklist DegeneratedNoAliasAndNoAliasArgGuards;
   ProvenanceWorklist RemainingNoAliasArgGuards;
   InstructionSet DecentNoAliasArgGuards;
@@ -864,10 +868,11 @@ bool PropagateAndConvertNoAliasPass::doit(Function &F, DominatorTree &DT) {
     I->eraseFromParent();
   }
 
-  LLVM_DEBUG(llvm::dbgs() << "- Retrieving ptr_provenance PHI nodes and decent "
-                             "llvm.experimental.ptr.provenance\n");
+  LLVM_DEBUG(llvm::dbgs() << "- Retrieving ptr_provenance PHI nodes, selects "
+                             "and decent llvm.experimental.ptr.provenance\n");
   deduceProvenancePHIs(CollapseableProvenanceNoAliasIntrinsics, ProvenancePHIs,
-                       DecentNoAliasArgGuards, DeadBasicBlocks);
+                       ProvenanceSelects, DecentNoAliasArgGuards,
+                       DeadBasicBlocks);
 
   LLVM_DEBUG(llvm::dbgs()
              << "- looking through remaining llvm.experimental.ptr.provenance");
@@ -894,7 +899,7 @@ bool PropagateAndConvertNoAliasPass::doit(Function &F, DominatorTree &DT) {
       CreationList; // Tracks all keys in Handled, but in a reproducable way
   propagateInstructionsForProvenance(InstructionsForProvenance, Handled,
                                      CreationList, ProvenancePHIs,
-                                     DeadBasicBlocks);
+                                     ProvenanceSelects, DeadBasicBlocks);
 
   // PHASE 2: add missing load/store/intrinsic instructions:
   for (auto *I : LoadStoreIntrinsicInstructions) {
@@ -1058,15 +1063,28 @@ bool PropagateAndConvertNoAliasPass::doit(Function &F, DominatorTree &DT) {
 
         if (isa<SelectInst>(I)) {
           // ======================================== select -> { lhs, rhs }
-          I2NewV[I] = Builder.CreateSelect(
-              I->getOperand(0),
-              createBitOrPointerOrAddrSpaceCast(
-                  getNewIOrOperand(Deps[0], I->getOperand(1)), I->getType(),
-                  VT2C),
-              createBitOrPointerOrAddrSpaceCast(
-                  getNewIOrOperand(Deps[1], I->getOperand(2)), I->getType(),
-                  VT2C),
-              Twine("prov.") + I->getName());
+          if (ProvenanceSelects.contains(I)) {
+            // An existing ptr_provenance select, e.g. with a guard input
+            // after inlining: update it in place, like a ptr_provenance PHI.
+            I->setOperand(1, createBitOrPointerOrAddrSpaceCast(
+                                 getNewIOrOperand(Deps[0], I->getOperand(1)),
+                                 I->getType(), VT2C));
+            I->setOperand(2, createBitOrPointerOrAddrSpaceCast(
+                                 getNewIOrOperand(Deps[1], I->getOperand(2)),
+                                 I->getType(), VT2C));
+            I2NewV[I] = I;
+          } else {
+            // A select on the pointer path gets a new ptr_provenance select.
+            I2NewV[I] = Builder.CreateSelect(
+                I->getOperand(0),
+                createBitOrPointerOrAddrSpaceCast(
+                    getNewIOrOperand(Deps[0], I->getOperand(1)), I->getType(),
+                    VT2C),
+                createBitOrPointerOrAddrSpaceCast(
+                    getNewIOrOperand(Deps[1], I->getOperand(2)), I->getType(),
+                    VT2C),
+                Twine("prov.") + I->getName());
+          }
         } else if (isa<LoadInst>(I)) {
           // ======================================== load -> { ptr }
           LoadInst *LI = cast<LoadInst>(I);
